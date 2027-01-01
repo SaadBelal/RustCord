@@ -986,9 +986,11 @@ fn masonry(ui: &mut Ui, t: &Theme, salt: &str, from_top: bool, tiles: &[Tile], m
     let autoplay = super::gif_plays_now(false);
     gif_list(("gif_grid", salt), from_top).show(ui, |ui| {
         let gap = 6.0;
-        let col_w = ((ui.available_width() - gap) / 2.0).floor();
+        let avail = ui.available_width();
+        let cols = ((avail + gap) / (200.0 + gap)).floor().max(2.0) as usize;
+        let col_w = ((avail - gap * (cols - 1) as f32) / cols as f32).floor();
         let origin = ui.cursor().min;
-        let mut heights = [0.0_f32; 2];
+        let mut heights = vec![0.0_f32; cols];
         // (Tile under the pointer, since when.) Scrolling restarts the wait.
         let rest_id = ui.id().with("gif_rest");
         let now = ui.input(|i| i.time);
@@ -996,7 +998,11 @@ fn masonry(ui: &mut Ui, t: &Theme, salt: &str, from_top: bool, tiles: &[Tile], m
         let mut rest: (usize, f64) = ui.data(|d| d.get_temp(rest_id)).unwrap_or((usize::MAX, now));
         let mut any_hot = false;
         for (i, tile) in tiles.iter().enumerate() {
-            let col = if heights[0] <= heights[1] { 0 } else { 1 };
+            let col = heights
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(idx, _)| idx);
             let h = if tile.w > 0.0 && tile.h > 0.0 { col_w * tile.h / tile.w } else { col_w }.clamp(60.0, 320.0);
             let rect = Rect::from_min_size(origin + vec2(col as f32 * (col_w + gap), heights[col]), vec2(col_w, h));
             heights[col] += h + gap;
@@ -1046,7 +1052,8 @@ fn masonry(ui: &mut Ui, t: &Theme, salt: &str, from_top: bool, tiles: &[Tile], m
             rest.0 = usize::MAX;
         }
         ui.data_mut(|d| d.insert_temp(rest_id, rest));
-        ui.allocate_space(vec2(ui.available_width(), heights[0].max(heights[1])));
+        let total_h = heights.into_iter().fold(0.0_f32, f32::max);
+        ui.allocate_space(vec2(avail, total_h));
     });
 }
 
@@ -1062,13 +1069,15 @@ fn paint_trending(p: &egui::Painter, c: Pos2, color: Color32) {
 fn gif_home(ui: &mut Ui, t: &Theme, from_top: bool, fav_bg: Option<(String, String)>, trending_bg: Option<(String, String)>, cats: &[(String, String)], action: &mut Option<GifAction>, played: &mut Vec<String>) {
     gif_list("gif_home", from_top).show(ui, |ui| {
         let gap = 8.0;
-        let w = ((ui.available_width() - gap) / 2.0).floor();
+        let avail = ui.available_width();
+        let cols = ((avail + gap) / (200.0 + gap)).floor().max(2.0) as usize;
+        let w = ((avail - gap * (cols - 1) as f32) / cols as f32).floor();
         let th = 110.0;
         let origin = ui.cursor().min;
         let count = 2 + cats.len();
         let scrolling = ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.raw_scroll_delta != egui::Vec2::ZERO);
         for i in 0..count {
-            let rect = Rect::from_min_size(origin + vec2((i % 2) as f32 * (w + gap), (i / 2) as f32 * (th + gap)), vec2(w, th));
+            let rect = Rect::from_min_size(origin + vec2((i % cols) as f32 * (w + gap), (i / cols) as f32 * (th + gap)), vec2(w, th));
             if !ui.is_rect_visible(rect) {
                 continue;
             }
@@ -1115,7 +1124,7 @@ fn gif_home(ui: &mut Ui, t: &Theme, from_top: bool, fav_bg: Option<(String, Stri
                 });
             }
         }
-        ui.allocate_space(vec2(ui.available_width(), count.div_ceil(2) as f32 * (th + gap)));
+        ui.allocate_space(vec2(avail, count.div_ceil(cols) as f32 * (th + gap)));
     });
 }
 

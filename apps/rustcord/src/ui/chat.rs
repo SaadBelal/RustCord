@@ -2965,7 +2965,8 @@ impl RustCord {
                 }
                 let tag = reactors_tag(msg, &emoji, count, burst);
                 if !self.api_busy(&tag) && self.api_result(&tag).is_none() {
-                    self.api(&tag, reqwest::Method::GET, format!("/channels/{channel}/messages/{msg}/reactions/{}?limit=3&type={}", emoji.api_path(), u8::from(burst)), None);
+                    let limit = if self.rencord.enabled(rencord::plugins::who_reacted::ID).is_some() { 6 } else { 3 };
+                    self.api(&tag, reqwest::Method::GET, format!("/channels/{channel}/messages/{msg}/reactions/{}?limit={limit}&type={}", emoji.api_path(), u8::from(burst)), None);
                 }
             }
             UiAction::GuildPage(guild, page) => self.open_guild_page(guild, page),
@@ -5104,7 +5105,19 @@ impl RustCord {
     /// shows, then its emoji, then its count as it widens for it).
     /// One reaction chip: the plain reactions, or (`burst`) the Super
     /// Reactions in the emoji's colours with Discord's glow.
-    fn reaction_chip(&self, ui: &mut Ui, r: &Reaction, burst: bool, pop: Option<super::message_motion::Pop>) -> Response {
+    fn reaction_chip(
+        &self,
+        ui: &mut Ui,
+        m_id: Id,
+        r: &Reaction,
+        burst: bool,
+        pop: Option<super::message_motion::Pop>,
+        who: Option<(&[User], bool, Option<Id>, &mut Vec<UiAction>)>,
+    ) -> Response {
+        const MAX_AVATARS: usize = 5;
+        const AVATAR_SIZE: f32 = 18.0;
+        const AVATAR_STEP: f32 = 20.0;
+
         let font = bold_font(14.0);
         let (count, me) = if burst { (r.count_details.burst, r.me_burst) } else { (r.normal_count(), r.me) };
         let galley = ui.painter().layout_no_wrap(count.to_string(), font, Color32::PLACEHOLDER);
@@ -5112,14 +5125,36 @@ impl RustCord {
         if pop.is_some() {
             ui.ctx().request_repaint();
         }
-        let size = vec2(1.0 + 6.0 + 20.0 + 6.0 + ((galley.size().x + 6.0) * p.count).round() + 1.0, 30.0);
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let base_w = 1.0 + 6.0 + 20.0 + 6.0 + ((galley.size().x + 6.0) * p.count).round() + 1.0;
+
+        let shown_count = who.as_ref().map_or(0, |(u, _, _, _)| u.len().min(MAX_AVATARS));
+        let overflow = if shown_count > 0 { (count as usize).saturating_sub(shown_count) } else { 0 };
+        let extra_galley = (overflow > 0).then(|| ui.painter().layout_no_wrap(format!("+{overflow}"), bold_font(11.0), Color32::PLACEHOLDER));
+        let avatars_w = if shown_count > 0 {
+            let av_span = AVATAR_SIZE + AVATAR_STEP * (shown_count.saturating_sub(1)) as f32;
+            let ov_w = extra_galley.as_ref().map_or(0.0, |g| 4.0 + g.size().x);
+            2.0 + av_span + ov_w + 5.0
+        } else {
+            0.0
+        };
+
+        let size = vec2(base_w + avatars_w, 30.0);
+        let clickable_avatars = who.as_ref().is_some_and(|(_, c, _, _)| *c) && shown_count > 0;
+        let (rect, outer) = ui.allocate_exact_size(size, if clickable_avatars { Sense::hover() } else { Sense::click() });
+        let outer_hovered = outer.hovered();
+        let chip_id = ui.id().with(("rx_chip", m_id.0, r.emoji.id.map_or(0, |i| i.0), r.emoji.name.as_deref().unwrap_or(""), burst));
+        let resp = if clickable_avatars {
+            let toggle_rect = Rect::from_min_max(rect.min, pos2(rect.left() + base_w, rect.max.y));
+            ui.interact(toggle_rect, chip_id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            outer.on_hover_cursor(CursorIcon::PointingHand)
+        };
+        let hovered = resp.hovered() || outer_hovered;
         let grey = |a: u8| crate::style::rgba(151, 151, 159, a);
         let (mut fill, mut border, mut text_color) = if me {
             let t = &self.theme;
             (t.accent_alpha(61), t.accent, t.brand_shade(Color32::from_rgb(185, 200, 255)))
-        } else if resp.hovered() {
+        } else if hovered {
             (grey(41), grey(10), Color32::from_rgb(251, 251, 251))
         } else {
             (grey(31), Color32::TRANSPARENT, Color32::from_rgb(171, 172, 178))
@@ -5144,7 +5179,34 @@ impl RustCord {
         let text_pos = pos2(icon.right() + 6.0, rect.center().y - galley.size().y / 2.0);
         // (Cut to the pill while it widens for the count.)
         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley_with_override_text_color(text_pos, galley, text_color.gamma_multiply(p.count));
-        resp.on_hover_cursor(CursorIcon::PointingHand)
+
+        if let Some((users, clickable, guild, actions)) = who {
+            if shown_count > 0 {
+                let mut x = rect.left() + base_w + 2.0;
+                for user in users.iter().take(MAX_AVATARS) {
+                    let av_rect = Rect::from_center_size(pos2(x + AVATAR_SIZE / 2.0, rect.center().y), vec2(AVATAR_SIZE, AVATAR_SIZE));
+                    paint_avatar(ui, av_rect, Some(user.avatar_or_default(32)), user.display_name());
+                    if clickable {
+                        let av_id = chip_id.with(("who_av", user.id.0));
+                        let av_resp = ui.interact(av_rect, av_id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        let label = self.store.nick_in(guild, None, user.id).unwrap_or_else(|| user.display_name().to_string());
+                        if av_resp.on_hover_text(label).clicked() {
+                            actions.push(UiAction::OpenProfile {
+                                user: Box::new(user.clone()),
+                                guild,
+                                pos: av_rect.right_top() + vec2(8.0, 0.0),
+                            });
+                        }
+                    }
+                    x += AVATAR_STEP;
+                }
+                if let Some(ov) = extra_galley {
+                    let ov_pos = pos2(x + 2.0, rect.center().y - ov.size().y / 2.0);
+                    ui.painter().galley_with_override_text_color(ov_pos, ov, text_color.gamma_multiply(0.85));
+                }
+            }
+        }
+        resp
     }
 
     /// Discord's reaction tooltip: the emoji, big, and who reacted with it
@@ -5174,6 +5236,7 @@ impl RustCord {
             Some(Ok(v)) => v.as_array().map(|users| {
                 users
                     .iter()
+                    .take(3)
                     .filter_map(|u| {
                         let id = u["id"].as_str().and_then(|s| s.parse::<u64>().ok()).map(Id);
                         let nick = id.and_then(|id| self.store.nick_in(guild, None, id));
@@ -6311,12 +6374,16 @@ impl RustCord {
                             if let (0, (_, Some(keys))) = (i, self.invites.of(m)) {
                                 self.invite_cards(ui, m, &keys, actions);
                             }
-                            self.attachments_ui(ui, &s.attachments, self.sensitive_mask(m), (m.channel_id, m.id), actions);
-                            for sticker in &s.sticker_items {
-                                self.sticker_ui(ui, s, sticker, false, actions);
+                            if self.media_hidden(m.id) && rencord::plugins::hide_media::has_media(s) {
+                                self.media_hidden_ui(ui, !s.content.is_empty() && !link_only_media(s));
+                            } else {
+                                self.attachments_ui(ui, &s.attachments, self.sensitive_mask(m), (m.channel_id, m.id), actions);
+                                for sticker in &s.sticker_items {
+                                    self.sticker_ui(ui, s, sticker, false, actions);
+                                }
+                                self.embeds_ui(ui, s, actions);
+                                self.components_ui(ui, s, &s.components, actions);
                             }
-                            self.embeds_ui(ui, s, actions);
-                            self.components_ui(ui, s, &s.components, actions);
                             // Discord's: the time today, "Yesterday at …", a weekday within the week.
                             let when = crate::dates::cached_iso(&s.timestamp, Shown::Relative(Relative::Recent));
                             super::forward_source::show(ui, t, &self.store, m.message_reference.as_ref(), self.guild_of(m), &when);
@@ -6373,55 +6440,69 @@ impl RustCord {
         }
         // (FakeNitro draws GIF uploads that are stickers as stickers.)
         let sticker_files = fake.as_ref().map(|f| &f.sticker_files).filter(|s| !s.is_empty());
-        if editing.as_ref().is_some_and(|e| e.msg == m.id && e.channel == m.channel_id) && Some(m.author.id) == self.store.me_id() {
-            let busy = self.compose.removing.iter().any(|(_, _, msg, _)| *msg == m.id);
-            for a in m.attachments.iter().filter(|a| !sticker_files.is_some_and(|s| s.contains(&a.id))) {
-                ui.push_id(("edit_attachment", a.id), |ui| {
-                    ui.horizontal_top(|ui| {
-                        let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), if busy { Sense::hover() } else { Sense::click() });
-                        let hovered = !busy && r.hovered();
-                        ui.painter().rect_filled(rect, 6.0, if hovered { t.danger } else { t.bg_secondary });
-                        super::paint_icon(ui.painter(), rect.shrink(7.0), icon::CLOSE, if hovered { Color32::WHITE } else { t.interactive_normal });
-                        if !busy {
-                            super::a11y(&r, egui::WidgetType::Button, crate::i18n::trf("Remove Attachment {name}", &[("name", &a.filename)]));
-                            if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Remove Attachment")).clicked() {
-                                actions.push(UiAction::RemoveAttachment(m.channel_id, m.id, a.id));
-                            }
-                        }
-                        ui.vertical(|ui| self.attachments_ui(ui, std::slice::from_ref(a), self.sensitive_mask(m), (m.channel_id, m.id), actions));
-                    });
-                });
-            }
-        } else {
-            match sticker_files {
-                Some(s) => {
-                    let files: Vec<Attachment> = m.attachments.iter().filter(|a| !s.contains(&a.id)).cloned().collect();
-                    self.attachments_ui(ui, &files, self.sensitive_mask(m), (m.channel_id, m.id), actions);
-                }
-                None => self.attachments_ui(ui, &m.attachments, self.sensitive_mask(m), (m.channel_id, m.id), actions),
-            }
-        }
-
-        // Stickers (and FakeNitro's, after them).
         let fake_stickers = fake.as_ref().map_or(&[][..], |f| f.stickers.as_slice());
-        for (s, faked) in m.sticker_items.iter().map(|s| (s, false)).chain(fake_stickers.iter().map(|s| (s, true))) {
-            self.sticker_ui(ui, m, s, faked, actions);
+        let hide_media = self.media_hidden(m.id);
+        let is_editing = editing.as_ref().is_some_and(|e| e.msg == m.id && e.channel == m.channel_id) && Some(m.author.id) == self.store.me_id();
+        let has_main_media = rencord::plugins::hide_media::has_media(m) || !fake_stickers.is_empty();
+        if hide_media && !is_editing && has_main_media {
+            self.media_hidden_ui(ui, !m.content.is_empty() && !link_only_media(m));
+            // Poll.
+            if let Some(poll) = &m.poll {
+                ui.add_space(4.0);
+                self.poll_ui(ui, m, poll, actions);
+            }
+            // A game or Spotify invite.
+            self.activity_invite_ui(ui, m, actions);
+        } else {
+            if is_editing {
+                let busy = self.compose.removing.iter().any(|(_, _, msg, _)| *msg == m.id);
+                for a in m.attachments.iter().filter(|a| !sticker_files.is_some_and(|s| s.contains(&a.id))) {
+                    ui.push_id(("edit_attachment", a.id), |ui| {
+                        ui.horizontal_top(|ui| {
+                            let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), if busy { Sense::hover() } else { Sense::click() });
+                            let hovered = !busy && r.hovered();
+                            ui.painter().rect_filled(rect, 6.0, if hovered { t.danger } else { t.bg_secondary });
+                            super::paint_icon(ui.painter(), rect.shrink(7.0), icon::CLOSE, if hovered { Color32::WHITE } else { t.interactive_normal });
+                            if !busy {
+                                super::a11y(&r, egui::WidgetType::Button, crate::i18n::trf("Remove Attachment {name}", &[("name", &a.filename)]));
+                                if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Remove Attachment")).clicked() {
+                                    actions.push(UiAction::RemoveAttachment(m.channel_id, m.id, a.id));
+                                }
+                            }
+                            ui.vertical(|ui| self.attachments_ui(ui, std::slice::from_ref(a), self.sensitive_mask(m), (m.channel_id, m.id), actions));
+                        });
+                    });
+                }
+            } else {
+                match sticker_files {
+                    Some(s) => {
+                        let files: Vec<Attachment> = m.attachments.iter().filter(|a| !s.contains(&a.id)).cloned().collect();
+                        self.attachments_ui(ui, &files, self.sensitive_mask(m), (m.channel_id, m.id), actions);
+                    }
+                    None => self.attachments_ui(ui, &m.attachments, self.sensitive_mask(m), (m.channel_id, m.id), actions),
+                }
+            }
+
+            // Stickers (and FakeNitro's, after them).
+            for (s, faked) in m.sticker_items.iter().map(|s| (s, false)).chain(fake_stickers.iter().map(|s| (s, true))) {
+                self.sticker_ui(ui, m, s, faked, actions);
+            }
+
+            // Poll.
+            if let Some(poll) = &m.poll {
+                ui.add_space(4.0);
+                self.poll_ui(ui, m, poll, actions);
+            }
+
+            // Embeds (a poll result's data embed is drawn as its card instead).
+            self.embeds_ui(ui, m, actions);
+
+            // A game or Spotify invite.
+            self.activity_invite_ui(ui, m, actions);
+
+            // Buttons, select menus and Components V2 layout.
+            self.components_ui(ui, m, &m.components, actions);
         }
-
-        // Poll.
-        if let Some(poll) = &m.poll {
-            ui.add_space(4.0);
-            self.poll_ui(ui, m, poll, actions);
-        }
-
-        // Embeds (a poll result's data embed is drawn as its card instead).
-        self.embeds_ui(ui, m, actions);
-
-        // A game or Spotify invite.
-        self.activity_invite_ui(ui, m, actions);
-
-        // Buttons, select menus and Components V2 layout.
-        self.components_ui(ui, m, &m.components, actions);
 
         // Reactions (a new one pops in: see message_motion).
         let reactions_shown = self.discord_setting("render_reactions", true);
@@ -6438,10 +6519,40 @@ impl RustCord {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 // As Discord: a reaction's Super Reactions get their own
                 // chip, before the plain ones.
+                let who_cfg = self.who_reacted_config(m);
+                let guild = self.guild_of(m);
                 let chips = m.reactions.iter().flat_map(|r| [(r, true), (r, false)]).filter(|(r, burst)| if *burst { r.count_details.burst > 0 } else { r.normal_count() > 0 });
                 for (r, burst) in chips {
+                    let count = if burst { r.count_details.burst } else { r.normal_count() };
+                    let who_users = who_cfg.as_ref().and_then(|cfg| {
+                        if cfg.reactor_limit != 0 && count > cfg.reactor_limit {
+                            return None;
+                        }
+                        match self.who_reacted_users(m, r, count, burst) {
+                            Some(users) => Some((users, cfg.clickable_avatars)),
+                            None => {
+                                let gate_id = egui::Id::new("who_reacted_next_fetch");
+                                let next: f64 = ui.ctx().data(|d| d.get_temp(gate_id)).unwrap_or(0.0);
+                                let tag = reactors_tag(m.id, &r.emoji, count, burst);
+                                if now >= next && !self.api_busy(&tag) {
+                                    ui.ctx().data_mut(|d| d.insert_temp(gate_id, now + 0.25));
+                                    actions.push(UiAction::FetchReactors { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), count, burst });
+                                } else if now < next {
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(260));
+                                }
+                                None
+                            }
+                        }
+                    });
                     let pop = popping.then(|| self.message_motion.borrow().pop(m.id, super::message_motion::emoji_key(&r.emoji), now)).flatten();
-                    let chip = self.reaction_chip(ui, r, burst, pop);
+                    let chip = self.reaction_chip(
+                        ui,
+                        m.id,
+                        r,
+                        burst,
+                        pop,
+                        who_users.as_ref().map(|(u, clickable)| (u.as_slice(), *clickable, guild, &mut *actions)),
+                    );
                     if chip.secondary_clicked() {
                         let frame = ui.ctx().cumulative_pass_nr();
                         ui.data_mut(|d| d.insert_temp(egui::Id::new("reaction_context"), (m.id, frame, r.emoji.clone())));
@@ -6449,7 +6560,6 @@ impl RustCord {
                     if chip.clicked() {
                         actions.push(UiAction::React { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), burst, location: crate::backend::react_from::INLINE });
                     }
-                    let count = if burst { r.count_details.burst } else { r.normal_count() };
                     if chip.hovered() {
                         actions.push(UiAction::FetchReactors { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), count, burst });
                     }
@@ -6590,7 +6700,7 @@ impl RustCord {
                 let most = ((ui.available_width() - 280.0) / 58.0).floor().max(1.0) as usize;
                 let chips = m.reactions.iter().flat_map(|r| [(r, true), (r, false)]).filter(|(r, burst)| if *burst { r.count_details.burst > 0 } else { r.normal_count() > 0 });
                 for (r, burst) in chips.take(most) {
-                    let chip = self.reaction_chip(ui, r, burst, None);
+                    let chip = self.reaction_chip(ui, m.id, r, burst, None, None);
                     if chip.clicked() {
                         actions.push(UiAction::React { channel: ch, msg: m.id, emoji: r.emoji.clone(), burst, location: FORUM_TOOLBAR });
                     }
@@ -9191,7 +9301,56 @@ fn plugin_icon(icon: Option<rencord::ActionIcon>) -> &'static str {
         Some(rencord::ActionIcon::Translate) => icon::LANGUAGE,
         Some(rencord::ActionIcon::Mention) => icon::USER,
         Some(rencord::ActionIcon::Raw) => icon::CODE,
+        Some(rencord::ActionIcon::HideMedia) => icon::EYE_SLASH,
+        Some(rencord::ActionIcon::ShowMedia) => icon::EYE,
         None => icon::PLUGIN,
+    }
+}
+
+impl RustCord {
+    fn media_hidden(&self, id: Id) -> bool {
+        self.rencord
+            .plugin::<rencord::plugins::hide_media::HideMedia>(rencord::plugins::hide_media::ID)
+            .is_some_and(|p| p.is_hidden(id))
+    }
+
+    fn media_hidden_ui(&self, ui: &mut Ui, has_content: bool) {
+        if has_content {
+            ui.add_space(4.0);
+        }
+        ui.label(
+            RichText::new(crate::i18n::tr("Media Hidden"))
+                .family(crate::style::markup_family(false, true))
+                .size(text_px())
+                .color(self.theme.text_muted),
+        );
+    }
+
+    fn who_reacted_config(&self, m: &Message) -> Option<rencord::plugins::who_reacted::Config> {
+        let entry = self.rencord.enabled(rencord::plugins::who_reacted::ID)?;
+        let cfg = rencord::plugins::who_reacted::config(&entry.settings);
+        if cfg.disable_read_only
+            && self.store.channels.get(&m.channel_id).is_some_and(|c| c.guild_id.is_some() && !self.store.can_send(c))
+        {
+            return None;
+        }
+        if m.reactions.len() > cfg.reaction_limit {
+            return None;
+        }
+        Some(cfg)
+    }
+
+    fn who_reacted_users(&self, m: &Message, r: &Reaction, count: u32, burst: bool) -> Option<Vec<User>> {
+        let res = self.api_result(&reactors_tag(m.id, &r.emoji, count, burst))?;
+        let Ok(val) = res else { return Some(Vec::new()) };
+        let arr = val.as_array()?;
+        let hide_blocked = self.rencord.enabled("NoBlockedMessages").is_some();
+        let users: Vec<User> = arr
+            .iter()
+            .filter_map(|u| serde_json::from_value::<User>(u.clone()).ok())
+            .filter(|u| !hide_blocked || !self.store.relationships.get(&u.id).is_some_and(|rel| rel.kind == 2))
+            .collect();
+        Some(users)
     }
 }
 
