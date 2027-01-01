@@ -2964,7 +2964,11 @@ impl RustCord {
                     return;
                 }
                 let tag = reactors_tag(msg, &emoji, count, burst);
-                if !self.api_busy(&tag) && self.api_result(&tag).is_none() {
+                let stale = match self.api_result(&tag) {
+                    None | Some(Err(_)) => true,
+                    Some(Ok(v)) => count > 0 && v.as_array().is_some_and(Vec::is_empty),
+                };
+                if !self.api_busy(&tag) && stale {
                     let limit = if self.rencord.enabled(rencord::plugins::who_reacted::ID).is_some() { 6 } else { 3 };
                     self.api(&tag, reqwest::Method::GET, format!("/channels/{channel}/messages/{msg}/reactions/{}?limit={limit}&type={}", emoji.api_path(), u8::from(burst)), None);
                 }
@@ -6534,11 +6538,20 @@ impl RustCord {
                                 let gate_id = egui::Id::new("who_reacted_next_fetch");
                                 let next: f64 = ui.ctx().data(|d| d.get_temp(gate_id)).unwrap_or(0.0);
                                 let tag = reactors_tag(m.id, &r.emoji, count, burst);
-                                if now >= next && !self.api_busy(&tag) {
-                                    ui.ctx().data_mut(|d| d.insert_temp(gate_id, now + 0.25));
+                                let retry_id = egui::Id::new(("who_reacted_retry", &tag));
+                                let retry_at: f64 = ui.ctx().data(|d| d.get_temp(retry_id)).unwrap_or(0.0);
+                                let ready_at = next.max(retry_at);
+                                if now >= ready_at && !self.api_busy(&tag) {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(gate_id, now + 0.25);
+                                        // If this tag already returned stale/error once, wait longer before retrying again.
+                                        if self.api_result(&tag).is_some() {
+                                            d.insert_temp(retry_id, now + 2.0);
+                                        }
+                                    });
                                     actions.push(UiAction::FetchReactors { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), count, burst });
-                                } else if now < next {
-                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(260));
+                                } else if now < ready_at {
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((ready_at - now).max(0.02)));
                                 }
                                 None
                             }
@@ -9341,15 +9354,31 @@ impl RustCord {
     }
 
     fn who_reacted_users(&self, m: &Message, r: &Reaction, count: u32, burst: bool) -> Option<Vec<User>> {
+        let me_reacted = if burst { r.me_burst } else { r.me };
+        if count == 1 && me_reacted {
+            if let Some(me) = &self.store.me {
+                return Some(vec![me.clone()]);
+            }
+        }
         let res = self.api_result(&reactors_tag(m.id, &r.emoji, count, burst))?;
-        let Ok(val) = res else { return Some(Vec::new()) };
+        let Ok(val) = res else { return None };
         let arr = val.as_array()?;
+        if arr.is_empty() && count > 0 {
+            return None;
+        }
         let hide_blocked = self.rencord.enabled("NoBlockedMessages").is_some();
-        let users: Vec<User> = arr
+        let mut users: Vec<User> = arr
             .iter()
             .filter_map(|u| serde_json::from_value::<User>(u.clone()).ok())
             .filter(|u| !hide_blocked || !self.store.relationships.get(&u.id).is_some_and(|rel| rel.kind == 2))
             .collect();
+        if me_reacted && count <= 6 {
+            if let Some(me) = &self.store.me {
+                if !users.iter().any(|u| u.id == me.id) {
+                    users.push(me.clone());
+                }
+            }
+        }
         Some(users)
     }
 }
