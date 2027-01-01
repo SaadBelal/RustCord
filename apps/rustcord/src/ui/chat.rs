@@ -5398,7 +5398,7 @@ impl RustCord {
         r: &Reaction,
         burst: bool,
         pop: Option<super::message_motion::Pop>,
-        who: Option<(&[User], bool, Option<Id>, &mut Vec<UiAction>)>,
+        who: Option<ChipReactors<'_>>,
     ) -> Response {
         const MAX_AVATARS: usize = 5;
         const AVATAR_SIZE: f32 = 18.0;
@@ -5413,7 +5413,7 @@ impl RustCord {
         }
         let base_w = 1.0 + 6.0 + 20.0 + 6.0 + ((galley.size().x + 6.0) * p.count).round() + 1.0;
 
-        let shown_count = who.as_ref().map_or(0, |(u, _, _, _)| u.len().min(MAX_AVATARS));
+        let shown_count = who.as_ref().map_or(0, |w| w.users.len().min(MAX_AVATARS));
         let overflow = if shown_count > 0 { (count as usize).saturating_sub(shown_count) } else { 0 };
         let extra_galley = (overflow > 0).then(|| ui.painter().layout_no_wrap(format!("+{overflow}"), bold_font(11.0), Color32::PLACEHOLDER));
         let avatars_w = if shown_count > 0 {
@@ -5425,7 +5425,7 @@ impl RustCord {
         };
 
         let size = vec2(base_w + avatars_w, 30.0);
-        let clickable_avatars = who.as_ref().is_some_and(|(_, c, _, _)| *c) && shown_count > 0;
+        let clickable_avatars = who.as_ref().is_some_and(|w| w.clickable) && shown_count > 0;
         let (rect, outer) = ui.allocate_exact_size(size, if clickable_avatars { Sense::hover() } else { Sense::click() });
         let outer_hovered = outer.hovered();
         let chip_id = ui.id().with(("rx_chip", m_id.0, r.emoji.id.map_or(0, |i| i.0), r.emoji.name.as_deref().unwrap_or(""), burst));
@@ -5466,20 +5466,20 @@ impl RustCord {
         // (Cut to the pill while it widens for the count.)
         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley_with_override_text_color(text_pos, galley, text_color.gamma_multiply(p.count));
 
-        if let Some((users, clickable, guild, actions)) = who {
+        if let Some(w) = who {
             if shown_count > 0 {
                 let mut x = rect.left() + base_w + 2.0;
-                for user in users.iter().take(MAX_AVATARS) {
+                for user in w.users.iter().take(MAX_AVATARS) {
                     let av_rect = Rect::from_center_size(pos2(x + AVATAR_SIZE / 2.0, rect.center().y), vec2(AVATAR_SIZE, AVATAR_SIZE));
                     paint_avatar(ui, av_rect, Some(user.avatar_or_default(32)), user.display_name());
-                    if clickable {
+                    if w.clickable {
                         let av_id = chip_id.with(("who_av", user.id.0));
                         let av_resp = ui.interact(av_rect, av_id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                        let label = self.store.nick_in(guild, None, user.id).unwrap_or_else(|| user.display_name().to_string());
+                        let label = self.store.nick_in(w.guild, None, user.id).unwrap_or_else(|| user.display_name().to_string());
                         if av_resp.on_hover_text(label).clicked() {
-                            actions.push(UiAction::OpenProfile {
+                            w.actions.push(UiAction::OpenProfile {
                                 user: Box::new(user.clone()),
-                                guild,
+                                guild: w.guild,
                                 pos: av_rect.right_top() + vec2(8.0, 0.0),
                             });
                         }
@@ -6870,7 +6870,12 @@ impl RustCord {
                         r,
                         burst,
                         pop,
-                        who_users.as_ref().map(|(u, clickable)| (u.as_slice(), *clickable, guild, &mut *actions)),
+                        who_users.as_ref().map(|(u, clickable)| ChipReactors {
+                            users: u.as_slice(),
+                            clickable: *clickable,
+                            guild,
+                            actions,
+                        }),
                     );
                     if burst && popping {
                         let playing = self.message_motion.borrow_mut().bursting(m.id, super::message_motion::emoji_key(&r.emoji), chip.hovered(), now);
@@ -9700,6 +9705,13 @@ fn whole_date(time: Response, m: &Message) {
     time.on_hover_ui(|ui| {
         ui.label(&*crate::dates::cached_iso(&m.timestamp, Shown::Format(Format::FullDateTime)));
     });
+}
+
+struct ChipReactors<'a> {
+    users: &'a [User],
+    clickable: bool,
+    guild: Option<Id>,
+    actions: &'a mut Vec<UiAction>,
 }
 
 /// A plugin message action's icon (the Rencord puzzle piece if it has none).
